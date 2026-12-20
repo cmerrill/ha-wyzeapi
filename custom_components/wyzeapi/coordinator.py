@@ -81,6 +81,9 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
         if self._current_command:
             return self.data
 
+        # A timer left over from a recent command must not cut this read short.
+        self._cancel_pending_disconnect()
+
         client = await self._get_ble_client()
         if client is None:
             raise UpdateFailed(
@@ -88,6 +91,9 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
             )
 
         try:
+            # Reading state and battery can take longer than the ~6s an
+            # undeclared connection survives, so declare it first like the app.
+            await self._send_connection_type(client)
             value = await client.read_gatt_char(YDBLE_LOCK_STATE_UUID)
             result = self._parse_state(value)
             result["battery"] = await self._read_battery(client)
@@ -171,10 +177,14 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
                 err,
             )
 
-    def _schedule_disconnect(self, delay: int) -> None:
-        # A stale timer would fire mid-command and clear _current_command.
+    def _cancel_pending_disconnect(self) -> None:
         if self._disconnect_task and not self._disconnect_task.done():
             self._disconnect_task.cancel()
+        self._disconnect_task = None
+
+    def _schedule_disconnect(self, delay: int) -> None:
+        # A stale timer would fire mid-command and clear _current_command.
+        self._cancel_pending_disconnect()
         self._disconnect_task = asyncio.create_task(self._disconnect(delay=delay))
 
     async def _clear_notifications(self, client: BleakClient) -> None:
