@@ -31,6 +31,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 import homeassistant.helpers.entity_registry as er
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_change,
@@ -77,7 +78,13 @@ async def async_setup_entry(
 
     locks = await lock_service.get_locks()
     sensors = []
+    coordinators = hass.data[DOMAIN][config_entry.entry_id].get("coordinators", {})
     for lock in locks:
+        if lock.product_model == "YD_BT1":
+            # Lock Bolt: battery comes over Bluetooth via the coordinator
+            if (coordinator := coordinators.get(lock.mac)) is not None:
+                sensors.append(WyzeLockBoltBatterySensor(coordinator))
+            continue
         sensors.append(WyzeLockBatterySensor(lock, WyzeLockBatterySensor.LOCK_BATTERY))
         sensors.append(
             WyzeLockBatterySensor(lock, WyzeLockBatterySensor.KEYPAD_BATTERY)
@@ -119,6 +126,39 @@ async def async_setup_entry(
         )
 
     async_add_entities(sensors, True)
+
+
+class WyzeLockBoltBatterySensor(CoordinatorEntity, SensorEntity):
+    """Battery level of a Wyze Lock Bolt, read over Bluetooth."""
+
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator)
+        self._lock = coordinator._lock
+
+    @property
+    def name(self) -> str:
+        """Name of the sensor."""
+        return f"{self._lock.nickname} Lock Battery"
+
+    @property
+    def unique_id(self) -> str:
+        """Unique ID (same as the legacy lock battery sensor, so it is reused)."""
+        return f"{self._lock.nickname}.lock_battery"
+
+    @property
+    def native_value(self):
+        """Return the battery percentage."""
+        return (self.coordinator.data or {}).get("battery")
+
+    @property
+    def device_info(self):
+        """Return the device info (same device as the lock entity)."""
+        return {"identifiers": {(DOMAIN, self._lock.mac)}}
 
 
 class WyzeLockBatterySensor(SensorEntity):

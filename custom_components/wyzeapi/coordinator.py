@@ -14,7 +14,12 @@ from homeassistant.exceptions import HomeAssistantError, PlatformNotReady
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from wyzeapy.services.lock_service import LockService, Lock
 
-from .const import YDBLE_LOCK_STATE_UUID, YDBLE_UART_RX_UUID, YDBLE_UART_TX_UUID
+from .const import (
+    YDBLE_BATTERY_UUID,
+    YDBLE_LOCK_STATE_UUID,
+    YDBLE_UART_RX_UUID,
+    YDBLE_UART_TX_UUID,
+)
 from .token_manager import token_exception_handler
 from .ydble_utils import (
     decrypt_ecb,
@@ -26,6 +31,9 @@ from .ydble_utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# ASCII "loock" padding at bytes 11-15 of a decrypted battery block
+BATTERY_MARKER = b"loock"
 
 
 class WyzeLockBoltCoordinator(DataUpdateCoordinator):
@@ -50,7 +58,7 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
         self._bleak_client = None
         self._current_command = None
         # Initialize data to prevent errors during setup
-        self.data = {"state": None, "timestamp": None}
+        self.data = {"state": None, "timestamp": None, "battery": None}
 
     @token_exception_handler
     async def update_lock_info(self):
@@ -73,7 +81,9 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
 
         try:
             value = await client.read_gatt_char(YDBLE_LOCK_STATE_UUID)
-            return self._parse_state(value)
+            result = self._parse_state(value)
+            result["battery"] = await self._read_battery(client)
+            return result
         except BleakCharacteristicNotFoundError as e:
             raise UpdateFailed(
                 f"Characteristic {YDBLE_LOCK_STATE_UUID} not found on device {self._lock.nickname}. "
@@ -81,6 +91,35 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
             ) from e
         finally:
             await self._disconnect()
+
+    def _parse_battery(self, value: bytes | bytearray) -> int | None:
+        """Decode the battery block, or return None if it looks invalid.
+
+        The Battery Level characteristic returns a 16-byte AES-ECB block,
+        keyed like the lock state. Byte 0 is the percentage and bytes 11-15
+        hold the ASCII marker "loock", which is checked to reject garbage
+        (for example a wrong key).
+        """
+        if len(value) < 16:
+            return None
+        block = decrypt_ecb(self._uuid[-16:].lower(), bytes(value[:16]))
+        if block[11:16] != BATTERY_MARKER:
+            return None
+        level = block[0]
+        return level if 1 <= level <= 100 else None
+
+    async def _read_battery(self, client: BleakClient) -> int | None:
+        """Read the battery level (percent) without failing the state update."""
+        try:
+            value = await client.read_gatt_char(YDBLE_BATTERY_UUID)
+            level = self._parse_battery(value)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Could not read battery of %s: %s", self._lock.nickname, err)
+            return (self.data or {}).get("battery")
+        if level is None:
+            _LOGGER.debug("Ignoring invalid battery data from %s", self._lock.nickname)
+            return (self.data or {}).get("battery")
+        return level
 
     async def lock_unlock(self, command="lock"):
         if self._current_command:
@@ -127,7 +166,9 @@ class WyzeLockBoltCoordinator(DataUpdateCoordinator):
         await client.write_gatt_char(YDBLE_UART_TX_UUID, req, response=False)
 
     async def _handle_state(self, sender, data: bytearray):
-        self.data = self._parse_state(data)
+        new = self._parse_state(data)
+        new["battery"] = (self.data or {}).get("battery")
+        self.data = new
         self._current_command = None
         self.async_update_listeners()
 
